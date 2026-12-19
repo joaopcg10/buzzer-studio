@@ -1,0 +1,3 @@
+pyserial
+mpremote
+pywebview>=5

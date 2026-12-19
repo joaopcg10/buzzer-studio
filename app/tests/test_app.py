@@ -1,0 +1,438 @@
+"""Desktop tests: no board, no keyboard, no sound.
+
+    python -m unittest discover -s app/tests -t .
+"""
+import json
+import os
+import threading
+import time
+import unittest
+import urllib.error
+import urllib.request
+
+from app import pins
+from app.board import BoardError
+from app.engine import Engine, EngineError
+from app.midi import Translator
+from app.server import Server
+from app.settings import DEFAULTS
+from app.songs import Library, Sequencer, Song
+
+MUSIC_BOARD = DEFAULTS["music_board"]
+CP210X = [("COM9", 0x10C4, 0xEA60)]
+
+
+class FakeSettings:
+    def __init__(self, **values):
+        self.values = dict(DEFAULTS, **values)
+
+    def __getitem__(self, key):
+        return self.values[key]
+
+    def set(self, key, value):
+        self.values[key] = value
+
+
+class FakeBoard:
+    """Stands in for app.board.Board and records what is sent"""
+    fail_open = None            # a BoardError kind to raise on open
+    instances = []
+
+    def __init__(self, port):
+        if FakeBoard.fail_open:
+            raise BoardError(FakeBoard.fail_open, "cannot open")
+        self.port = port
+        self.sent = []          # (perf_counter, line)
+        self.errors = []
+        self.stopped = False
+        self.closed = None
+        self.fail_send = False
+        self._replies = []
+        FakeBoard.instances.append(self)
+
+    def start(self, pins=None):
+        self.pins = list(pins)
+        return len(self.pins)
+
+    def set_pins(self, pins):
+        if 39 in pins:
+            raise BoardError("bad_pins", "pins: refused")
+        self.pins = list(pins)
+        self.sent.append((time.perf_counter(), "K " + " ".join(map(str, pins))))
+        return len(pins)
+
+    def send(self, lines):
+        if self.fail_send:
+            raise OSError("unplugged")
+        now = time.perf_counter()
+        for line in lines:
+            self.sent.append((now, line))
+            if line == "?":
+                self._replies.append("S -1 / 0")
+
+    def poll(self):
+        out, self._replies = self._replies, []
+        return out
+
+    def close(self, silence=True):
+        self.closed = "silenced" if silence else "closed"
+
+    def lines(self):
+        return [line for _, line in self.sent]
+
+
+def make_engine(**settings):
+    FakeBoard.fail_open = None
+    FakeBoard.instances = []
+    engine = Engine(FakeSettings(**settings), Library(MUSIC_BOARD),
+                    board_factory=FakeBoard, midi_factory=lambda i, sink: FakeMidi(),
+                    probe=lambda port: True)
+    engine.start()
+    return engine
+
+
+class FakeMidi:
+    def close(self):
+        pass
+
+
+def settle(engine):
+    """Wait until the engine has handled everything queued so far"""
+    engine.call("mode", mode=engine.mode)
+
+
+class PinRules(unittest.TestCase):
+    def test_default_pins_are_fine(self):
+        self.assertEqual(pins.validate([18, 19, 21, 25, 32, 33]), ([], []))
+
+    def test_refusals(self):
+        for bad in ([], [0], [1], [3], [6], [11], [20], [24], [28], [31], [34], [39],
+                    [40], [-1], [18, 18], ["18"], [True], list(range(12, 20)) + [21]):
+            errors, _ = pins.validate(bad)
+            self.assertTrue(errors, bad)
+
+    def test_boot_pins_warn_only(self):
+        errors, warnings = pins.validate([2, 5, 12, 15])
+        self.assertEqual(errors, [])
+        self.assertEqual(len(warnings), 4)
+
+    def test_eight_allowed(self):
+        self.assertEqual(pins.validate([18, 19, 21, 25, 32, 33, 26, 27])[0], [])
+
+
+class Songs(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.library = Library(MUSIC_BOARD)
+
+    def test_default_pins_come_from_the_music_board(self):
+        self.assertEqual(self.library.default_pins(), (18, 19, 21, 25, 32, 33))
+
+    def test_every_song_compiles(self):
+        songs = self.library.songs()
+        self.assertGreaterEqual(len(songs), 1)
+        for song in songs:
+            self.assertEqual(song.error, "", song.name)
+            self.assertGreater(song.notes, 0, song.name)
+            used = {v for _, v, hz in song.events if hz}
+            self.assertEqual(used, set(range(song.voices)), song.name)
+
+    def test_voices_are_packed(self):
+        # Written for pins 18, 19, 21 and 25
+        song = self.library.get("tetris_full")
+        self.assertEqual(song.voices, 4)
+        self.assertEqual(song.dropped_on(4), 0)
+        self.assertGreater(song.dropped_on(3), 0)
+        self.assertIn("left out", song.info(3)["warnings"][0])
+
+    def test_missing_and_broken(self):
+        self.assertIsNone(self.library.get("no_such_song"))
+        self.assertTrue(Library(os.path.join(MUSIC_BOARD, "nowhere")).error)
+        self.assertEqual(Library(os.path.join(MUSIC_BOARD, "nowhere")).songs(), [])
+
+    def _song(self, events, length):
+        song = Song("t")
+        song.events, song.length_ms, song.voices = events, length, 2
+        return song
+
+    def test_sequencer_drops_note_off_before_a_different_pitch_only(self):
+        song = self._song([(0, 0, 440), (92, 0, 0), (100, 0, 523),      # pitch changes
+                           (192, 0, 0), (200, 0, 523),                  # same pitch again
+                           (300, 0, 0)], 400)
+        seq = Sequencer(song, 2)
+        self.assertEqual(seq.events, [(0, 0, 440), (100, 0, 523), (192, 0, 0),
+                                      (200, 0, 523), (300, 0, 0)])
+
+    def test_sequencer_walk_and_seek(self):
+        song = self._song([(0, 0, 440), (0, 1, 330), (500, 0, 0), (500, 1, 0),
+                           (600, 0, 262)], 1000)
+        seq = Sequencer(song, 2)
+        self.assertEqual(seq.due(0), ["T 0 440", "T 1 330"])
+        self.assertEqual(seq.next_ms(), 500)
+        self.assertEqual(seq.sounding(), ["T 0 440", "T 1 330"])
+        self.assertEqual(seq.due(700), ["T 0 0", "T 1 0", "T 0 262"])
+        self.assertFalse(seq.finished(700))
+        self.assertTrue(seq.finished(1000))
+        self.assertEqual(seq.seek(250), ["T 0 440", "T 1 330"])
+        self.assertEqual(Sequencer(song, 1).events, [(0, 0, 440), (500, 0, 0), (600, 0, 262)])
+
+
+class Translate(unittest.TestCase):
+    def test_notes_bend_sustain(self):
+        t = Translator(min_note=36)
+        self.assertEqual(t.translate(0x90, 60, 100), ["N 60 100"])
+        self.assertEqual(t.translate(0x90, 60, 0), ["F 60"])
+        self.assertEqual(t.translate(0x90, 20, 90), ["N 44 90"])
+        self.assertEqual(t.translate(0x80, 20, 0), ["F 44"])
+        self.assertEqual(t.translate(0xE0, 0, 0x40), ["B 0"])
+        self.assertEqual(t.translate(0xB0, 64, 127), ["P 1"])
+        self.assertEqual(t.translate(0x99, 36, 100), [])        # pads: channel 10
+
+
+class EngineTests(unittest.TestCase):
+    def setUp(self):
+        self.engine = make_engine()
+        self.addCleanup(self.engine.stop)
+
+    def connect(self):
+        self.engine.devices(CP210X, ["MPK mini 3"])
+        settle(self.engine)
+        return FakeBoard.instances[-1]
+
+    def test_connects_and_reports(self):
+        self.assertEqual(self.engine.snapshot()["board"]["state"], "not_found")
+        board = self.connect()
+        snap = self.engine.snapshot()
+        self.assertEqual(snap["board"]["state"], "connected")
+        self.assertEqual(snap["board"]["port"], "COM9")
+        self.assertEqual(snap["keyboard"], {"state": "connected", "name": "MPK mini 3",
+                                            "wanted": "MPK mini"})
+        self.assertEqual(board.pins, [18, 19, 21, 25, 32, 33])
+
+    def test_unplugging_both(self):
+        self.connect()
+        self.engine.devices([], [])
+        settle(self.engine)
+        snap = self.engine.snapshot()
+        self.assertEqual(snap["board"]["state"], "not_found")
+        self.assertEqual(snap["keyboard"]["state"], "not_found")
+        self.connect()
+        self.assertEqual(self.engine.snapshot()["board"]["state"], "connected")
+
+    def test_busy_port_is_not_grabbed_at_once(self):
+        FakeBoard.fail_open = "busy"
+        self.engine.devices(CP210X, [])
+        settle(self.engine)
+        self.assertEqual(self.engine.snapshot()["board"]["state"], "busy")
+        FakeBoard.fail_open = None
+        for _ in range(4):
+            self.engine.devices(CP210X, [])
+        settle(self.engine)
+        self.assertEqual(self.engine.snapshot()["board"]["state"], "busy")
+        self.engine.devices(CP210X, [])
+        settle(self.engine)
+        self.assertEqual(self.engine.snapshot()["board"]["state"], "connected")
+
+    def test_old_synth_waits_for_reconnect(self):
+        FakeBoard.fail_open = "old_synth"
+        self.engine.devices(CP210X, [])
+        self.engine.devices(CP210X, [])
+        settle(self.engine)
+        self.assertEqual(self.engine.snapshot()["board"]["state"], "old_synth")
+        FakeBoard.fail_open = None
+        self.engine.call("board", action="reconnect")
+        self.engine.devices(CP210X, [])
+        settle(self.engine)
+        self.assertEqual(self.engine.snapshot()["board"]["state"], "connected")
+
+    def test_release_is_sticky(self):
+        board = self.connect()
+        self.engine.call("board", action="release")
+        self.assertEqual(board.closed, "closed")
+        self.assertTrue(self.engine.settings["released"])
+        self.engine.devices(CP210X, [])
+        settle(self.engine)
+        self.assertEqual(self.engine.snapshot()["board"]["state"], "released")
+        self.engine.call("board", action="reconnect")
+        self.connect()
+        self.assertEqual(self.engine.snapshot()["board"]["state"], "connected")
+
+    def test_free_play(self):
+        board = self.connect()
+        self.engine.midi_message(0x90, 60, 100)
+        self.engine.midi_message(0xE0, 0, 0x60)
+        self.engine.midi_message(0xB0, 64, 127)
+        settle(self.engine)
+        snap = self.engine.snapshot()
+        self.assertEqual((snap["held"], snap["bend"], snap["pedal"]), ([60], 4096, True))
+        self.engine.midi_message(0x80, 60, 0)
+        settle(self.engine)
+        self.assertEqual(board.lines(), ["N 60 100", "B 4096", "P 1", "F 60"])
+        self.assertEqual(self.engine.snapshot()["held"], [])
+
+    def test_keyboard_is_ignored_in_songs_mode(self):
+        board = self.connect()
+        self.engine.call("mode", mode="songs")
+        self.engine.midi_message(0x90, 60, 100)
+        settle(self.engine)
+        self.assertEqual(board.lines(), ["X"])
+
+    def test_song_play_pause_resume_stop(self):
+        board = self.connect()
+        with self.assertRaises(EngineError):
+            self.engine.call("song", action="play", name="no_such_song")
+        self.engine.call("song", action="play", name="tetris_full")
+        time.sleep(0.6)
+        snap = self.engine.snapshot()
+        self.assertEqual((snap["mode"], snap["song"]["status"]), ("songs", "playing"))
+        self.assertTrue(any(v is not None for v in snap["voices"]))
+        self.engine.call("song", action="pause")
+        paused_at = self.engine.snapshot()["song"]["pos_ms"]
+        count = len(board.sent)
+        self.assertEqual(board.lines()[-1], "X")
+        time.sleep(0.3)
+        self.assertEqual(len(board.sent), count)                # nothing while paused
+        self.assertEqual(self.engine.snapshot()["voices"], [None] * 6)
+        self.engine.call("song", action="resume")
+        self.assertTrue(board.lines()[count].startswith("T "))  # held notes restart
+        time.sleep(0.3)
+        self.assertGreater(self.engine.snapshot()["song"]["pos_ms"], paused_at + 200)
+        self.engine.call("song", action="stop")
+        snap = self.engine.snapshot()
+        self.assertEqual((snap["song"]["status"], snap["song"]["pos_ms"]), ("stopped", 0))
+        self.assertEqual(board.lines()[-1], "X")
+
+    def test_song_events_are_on_time_while_the_page_polls(self):
+        """The reason the engine never waits on a queue with a timeout"""
+        board = self.connect()
+        stop = threading.Event()
+
+        def hammer():
+            while not stop.is_set():
+                json.dumps(self.engine.snapshot())
+                time.sleep(0.01)
+        threading.Thread(target=hammer, daemon=True).start()
+        self.engine.call("song", action="play", name="tetris_full")
+        time.sleep(4)
+        stop.set()
+        t0 = self.engine._song_t0
+        song = self.engine.library.get("tetris_full")
+        expected = [t for t, _, _ in Sequencer(song, 6).events]
+        sent = [t for t, line in board.sent if line.startswith("T ")]
+        late = sorted((sent[i] - t0) * 1000 - expected[i] for i in range(len(sent)))
+        self.assertGreater(len(late), 50)
+        self.assertGreaterEqual(late[0], 0)                      # never early
+        self.assertLess(late[int(len(late) * 0.95)], 3, late[-5:])
+        self.assertLess(late[-1], 12, late[-5:])
+
+    def test_pins(self):
+        board = self.connect()
+        with self.assertRaises(EngineError):
+            self.engine.call("pins", pins=[18, 34])
+        with self.assertRaises(EngineError):
+            self.engine.call("pins", pins=[18, 18])
+        self.assertEqual(self.engine.call("pins", pins=[18, 19, 2])["warnings"],
+                         ["Pin 2 affects booting and is usually the on-board LED."])
+        self.assertEqual(board.pins, [18, 19, 2])
+        snap = self.engine.snapshot()
+        self.assertEqual((snap["pins"], snap["board"]["buzzers"]), ([18, 19, 2], 3))
+        self.assertEqual(self.engine.settings["pins"], [18, 19, 2])
+        with self.assertRaises(EngineError):
+            self.engine.call("test_pin", pin=33)
+        self.engine.call("test_pin", pin=19)
+        time.sleep(0.5)
+        self.assertEqual(board.lines()[-2:], ["T 1 880", "T 1 0"])
+
+    def test_write_error_means_disconnected(self):
+        board = self.connect()
+        board.fail_send = True
+        self.engine.midi_message(0x90, 60, 100)
+        settle(self.engine)
+        self.assertEqual(self.engine.snapshot()["board"]["state"], "not_found")
+
+    def test_stop_silences_the_board(self):
+        board = self.connect()
+        self.engine.stop()
+        self.assertEqual(board.closed, "silenced")
+
+
+class ServerTests(unittest.TestCase):
+    def setUp(self):
+        self.engine = make_engine()
+        self.engine.devices(CP210X, [])
+        settle(self.engine)
+        self.server = Server(0, self.engine)
+        self.url = self.server.url.rstrip("/")
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.addCleanup(self.engine.stop)
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+        self.addCleanup(self.server.closing.set)
+
+    def request(self, path, body=None, headers=None):
+        base = {"Origin": self.url, "Content-Type": "application/json"} if body is not None else {}
+        base.update(headers or {})
+        req = urllib.request.Request(self.url + path, headers=base,
+                                     data=None if body is None else json.dumps(body).encode())
+        try:
+            with urllib.request.urlopen(req, timeout=5) as res:
+                return res.status, res.read()
+        except urllib.error.HTTPError as e:
+            with e:
+                return e.code, e.read()
+
+    def test_page_and_files(self):
+        for path in ("/", "/app.css", "/app.js"):
+            status, body = self.request(path)
+            self.assertEqual(status, 200)
+            self.assertGreater(len(body), 500)
+        self.assertEqual(self.request("/settings.json")[0], 404)
+        self.assertEqual(self.request("/../settings.json")[0], 404)
+
+    def test_songs(self):
+        status, body = self.request("/api/songs")
+        songs = json.loads(body)["songs"]
+        self.assertEqual(status, 200)
+        self.assertIn("tetris_full", [s["name"] for s in songs])
+
+    def test_commands(self):
+        self.assertEqual(self.request("/api/mode", {"mode": "songs"})[0], 200)
+        self.assertEqual(self.engine.snapshot()["mode"], "songs")
+        self.assertEqual(self.request("/api/mode", {"mode": "loud"})[0], 409)
+        self.assertEqual(self.request("/api/song", {"action": "play", "name": "tetris_full"})[0], 200)
+        self.assertEqual(self.engine.snapshot()["song"]["status"], "playing")
+        self.assertEqual(self.request("/api/song", {"action": "pause"})[0], 200)
+        self.assertEqual(self.request("/api/song", {"action": "stop"})[0], 200)
+        status, body = self.request("/api/settings", {"pins": [18, 1]})
+        self.assertEqual(status, 409)
+        self.assertIn("serial link", json.loads(body)["error"])
+        self.assertEqual(self.request("/api/settings", {"pins": [18, 19]})[0], 200)
+        self.assertEqual(self.request("/api/test-pin", {"pin": 18})[0], 200)
+        self.assertEqual(self.request("/api/board", {"action": "release"})[0], 200)
+        self.assertEqual(self.request("/api/nothing", {})[0], 404)
+
+    def test_other_sites_are_refused(self):
+        body = {"mode": "songs"}
+        self.assertEqual(self.request("/api/mode", body, {"Origin": "http://evil.example"})[0], 403)
+        self.assertEqual(self.request("/api/mode", body, {"Origin": ""})[0], 403)
+        self.assertEqual(self.request("/api/mode", body, {"Content-Type": "text/plain"})[0], 415)
+        self.assertEqual(self.request("/api/songs", headers={"Host": "evil.example"})[0], 403)
+        self.assertEqual(self.engine.snapshot()["mode"], "free")
+
+    def test_event_stream(self):
+        with urllib.request.urlopen(self.url + "/events", timeout=5) as res:
+            first = res.readline().decode()
+            self.assertTrue(first.startswith("data: "))
+            self.assertEqual(json.loads(first[6:])["board"]["state"], "connected")
+            res.readline()
+            self.request("/api/mode", {"mode": "songs"})
+            second = res.readline().decode()
+            self.assertEqual(json.loads(second[6:])["mode"], "songs")
+
+    def test_second_copy_cannot_start(self):
+        with self.assertRaises(OSError):
+            Server(self.server.server_address[1], self.engine)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,124 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Buzzer Studio</title>
+<link rel="stylesheet" href="/app.css">
+</head>
+<body>
+<header class="top">
+  <div class="brand">
+    <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="10"/><circle cx="12" cy="12" r="3.2"/><path d="M12 2v4M12 18v4"/></svg>
+    <span>Buzzer Studio</span>
+  </div>
+  <div class="status">
+    <div class="pill" id="board-pill" title=""><i class="led"></i><span>Board</span></div>
+    <div class="pill" id="kb-pill" title=""><i class="led"></i><span>Keyboard</span></div>
+  </div>
+  <div class="mode" role="tablist" aria-label="Mode">
+    <button id="mode-free" role="tab" aria-selected="true">Free play</button>
+    <button id="mode-songs" role="tab" aria-selected="false">Songs</button>
+  </div>
+  <button class="icon" id="open-settings" aria-label="Settings" title="Settings">
+    <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3h.1a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8v.1a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg>
+  </button>
+</header>
+
+<div class="banner" id="banner" hidden></div>
+
+<main>
+  <section id="free" class="view">
+    <div class="panel">
+      <div class="panel-head">
+        <h2>Play the keyboard</h2>
+        <p id="free-hint">Up to <b id="free-count">6</b> notes at once. A further note replaces the one held longest.</p>
+      </div>
+      <div class="piano-wrap"><div class="piano" id="piano" aria-hidden="true"></div></div>
+      <div class="readouts">
+        <div class="readout">
+          <label>Held</label>
+          <div class="value mono" id="held-names">—</div>
+        </div>
+        <div class="readout">
+          <label>Pitch bend</label>
+          <div class="bend"><i id="bend-fill"></i><b></b></div>
+        </div>
+        <div class="readout">
+          <label>Sustain</label>
+          <div class="value"><i class="led" id="pedal-led"></i></div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section id="songs" class="view" hidden>
+    <div class="panel now">
+      <button class="transport" id="play-pause" aria-label="Play" disabled>
+        <svg class="i-play" viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5v14l11-7z"/></svg>
+        <svg class="i-pause" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 5h4v14H7zM13 5h4v14h-4z"/></svg>
+      </button>
+      <button class="transport small" id="stop" aria-label="Stop" disabled>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6h12v12H6z"/></svg>
+      </button>
+      <div class="now-text">
+        <div class="now-title" id="now-title">No song selected</div>
+        <div class="progress"><i id="progress-fill"></i></div>
+        <div class="now-time mono"><span id="now-pos">0:00</span><span id="now-len">0:00</span></div>
+      </div>
+      <div class="tiles" id="tiles"></div>
+    </div>
+    <div class="panel">
+      <div class="panel-head row">
+        <h2>Songs</h2>
+        <button class="ghost" id="reload-songs">Refresh</button>
+      </div>
+      <div class="notice" id="songs-error" hidden></div>
+      <ul class="song-list" id="song-list"></ul>
+    </div>
+  </section>
+</main>
+
+<div class="scrim" id="scrim" hidden></div>
+<aside class="drawer" id="drawer" hidden aria-label="Settings">
+  <div class="drawer-head">
+    <h2>Settings</h2>
+    <button class="icon" id="close-settings" aria-label="Close">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>
+    </button>
+  </div>
+
+  <h3>Buzzer pins</h3>
+  <p class="help">GPIO pins with a buzzer, in order. Songs put their first voice on the first pin.</p>
+  <ul class="pins" id="pin-list"></ul>
+  <form class="add-pin" id="add-pin">
+    <input id="new-pin" type="number" min="0" max="39" placeholder="GPIO" aria-label="GPIO number to add">
+    <button class="ghost" type="submit">Add pin</button>
+  </form>
+  <div class="notice" id="pin-message" hidden></div>
+  <div class="actions">
+    <button class="primary" id="apply-pins" disabled>Apply</button>
+    <button class="ghost" id="default-pins">Use defaults</button>
+  </div>
+
+  <h3>Board</h3>
+  <p class="help" id="board-text"></p>
+  <div class="actions">
+    <button class="ghost" id="release">Release port</button>
+    <button class="ghost" id="reconnect">Reconnect</button>
+  </div>
+  <p class="help">Release the port to use Thonny or mpremote on the board. It stays released until you reconnect.</p>
+
+  <h3>Keyboard</h3>
+  <p class="help" id="kb-text"></p>
+
+  <h3>App</h3>
+  <div class="actions">
+    <button class="danger" id="quit">Quit Buzzer Studio</button>
+  </div>
+</aside>
+
+<div class="toast" id="toast" hidden role="alert"></div>
+<script src="/app.js"></script>
+</body>
+</html>
