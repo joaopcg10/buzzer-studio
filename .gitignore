@@ -6,3 +6,4 @@ buzzer_studio.log
 # Songs stay local. Only the demo is published.
 music_board/musics/*
 !music_board/musics/tetris_full.json
+ROADMAP.md
