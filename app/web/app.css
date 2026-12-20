@@ -188,6 +188,26 @@ main { max-width: 1120px; margin: 0 auto; padding: 20px 24px 60px; }
   .banner { margin: 12px 14px 0; }
 }
 
+/* ---- knobs and pads ---- */
+.save-preset { display: flex; gap: 8px; flex-wrap: wrap; margin: -6px 0 18px; }
+.save-preset input, .knob-mode select { background: #0c0e11; border: 1px solid var(--line); border-radius: 9px;
+                     color: var(--text); padding: 8px 10px; font: inherit; font-size: 13.5px; }
+.save-preset input { width: 220px; }
+.chips button.own { border-style: dashed; }
+.last-control { font-family: var(--mono); font-size: 12px; margin-top: 8px; min-height: 18px; }
+.controls h4 { font-size: 12px; font-weight: 600; color: var(--muted); margin: 14px 0 6px; }
+.control { display: grid; grid-template-columns: 1fr auto auto auto; align-items: center; gap: 8px;
+           padding: 5px 6px 5px 10px; border-radius: 8px; font-size: 13.5px; }
+.control:nth-child(odd) { background: var(--panel-2); }
+.control .trig { font: 12px var(--mono); color: var(--muted); white-space: nowrap; }
+.control.learning { outline: 1px solid var(--accent); }
+.control.learning .trig { color: var(--accent); }
+.control button { border: 1px solid var(--line); background: #0c0e11; border-radius: 7px; padding: 3px 9px; font-size: 12.5px; }
+.control button.x { color: var(--muted); padding: 3px 7px; }
+.control button.x:hover:not(:disabled) { color: var(--bad); }
+.knob-mode { display: flex; align-items: center; gap: 10px; margin-top: 14px; font-size: 13.5px; color: var(--muted); }
+.knob-mode select { flex: 1; }
+
 /* ---- sound ---- */
 .sound { margin-top: 18px; }
 .patch-name { color: var(--accent); font-weight: 500; margin-left: 8px; font-size: 14px; }

@@ -15,6 +15,9 @@ DEFAULTS = {
     "min_note": 36,             # lower keys are moved up by octaves
     "transpose": 0,
     "patch": None,              # the sound and voice mode last used
+    "presets": [],              # your own presets: patches with a name
+    "controls": None,           # knob and pad map; None: the usual MPK mini numbers
+    "knob_mode": "absolute",    # or relative, relative_reversed
 }
 
 

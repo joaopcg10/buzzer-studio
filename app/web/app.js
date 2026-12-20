@@ -15,6 +15,7 @@ let draftPins = null;                       // pin list being edited, or null
 let toastTimer = 0;
 let patchInfo = null;                       // presets, modes and chords
 const touched = {};                         // slider key -> time last moved here
+let presetsKey = null, controlsKey = null;  // what the chips and the control list show
 
 // ---- talking to the app -------------------------------------------------
 
@@ -186,7 +187,10 @@ function render(s) {
       tile.firstElementChild.textContent = note === null ? "·" : noteName(note);
     });
   }
+  renderPresets(s.own_presets);
   renderPatch(s.patch);
+  renderControls(s);
+  $("delete-preset").hidden = !s.own_presets.includes(s.patch.name);
 
   // Song list highlights and enabled state
   for (const row of $("song-list").children) {
@@ -259,13 +263,6 @@ async function loadPatches() {
   try {
     patchInfo = await (await fetch("/api/patches")).json();
   } catch (e) { return; }
-  const presets = $("presets");
-  for (const p of patchInfo.presets) {
-    const b = document.createElement("button");
-    b.textContent = p.name;
-    b.onclick = () => post("/api/patch", { preset: p.name });
-    presets.appendChild(b);
-  }
   const modes = $("modes");
   for (const m of patchInfo.modes) {
     const b = document.createElement("button");
@@ -281,8 +278,89 @@ async function loadPatches() {
     o.textContent = c[0].toUpperCase() + c.slice(1);
     chord.appendChild(o);
   }
-  if (state) renderPatch(state.patch);
+  if (state) render(state);
 }
+
+function renderPresets(own) {
+  if (!patchInfo || presetsKey === own.join("\n")) return;
+  presetsKey = own.join("\n");
+  const presets = $("presets");
+  presets.textContent = "";
+  const names = patchInfo.presets.map((p) => p.name);
+  for (const name of names.concat(own)) {
+    const b = document.createElement("button");
+    b.textContent = name;
+    if (!names.includes(name)) { b.className = "own"; b.title = "One of your presets"; }
+    b.onclick = () => post("/api/patch", { preset: name });
+    presets.appendChild(b);
+  }
+}
+
+// ---- knobs and pads -----------------------------------------------------
+
+const KNOB_NAMES = {
+  width: "Width", velocity: "Touch", attack_width: "Attack start width", attack_ms: "Attack time",
+  lfo_depth: "LFO depth", lfo_rate: "LFO rate", lfo_delay: "LFO delay", detune: "Detune",
+};
+
+function triggerText(trigger) {
+  if (!trigger) return "—";
+  const [kind, channel, number] = trigger.split(":");
+  const what = kind === "cc" ? "CC " + number
+    : kind === "pc" ? "Program " + number
+    : "Note " + number + " (" + noteName(+number) + ")";
+  return what + " · ch " + channel;
+}
+
+function renderControls(s) {
+  const c = s.controls;
+  const last = c.last.split("=");
+  $("last-control").textContent = c.last ? "Last received: " + triggerText(last[0]) + " = " + last[1] : "Nothing received yet.";
+  if (document.activeElement !== $("knob-mode")) $("knob-mode").value = c.knob_mode;
+  const key = JSON.stringify([c.map, c.learning, s.own_presets]);
+  if (!patchInfo || key === controlsKey) return;
+  controlsKey = key;
+  const list = $("control-list");
+  list.textContent = "";
+  const group = (title, rows) => {
+    const h = document.createElement("h4");
+    h.textContent = title;
+    const box = document.createElement("div");
+    for (const [target, name, knob] of rows) {
+      const learning = c.learning === target;
+      const row = document.createElement("div");
+      row.className = "control" + (learning ? " learning" : "");
+      const label = document.createElement("span");
+      label.textContent = name;
+      const trig = document.createElement("span");
+      trig.className = "trig";
+      trig.textContent = learning ? (knob ? "turn a knob…" : "press a pad…") : triggerText(c.map[target]);
+      const learn = document.createElement("button");
+      learn.textContent = learning ? "Cancel" : "Learn";
+      learn.onclick = () => post("/api/controls", { learn: learning ? "" : target });
+      const x = document.createElement("button");
+      x.className = "x"; x.textContent = "✕"; x.setAttribute("aria-label", "Remove the control for " + name);
+      x.disabled = !c.map[target];
+      x.onclick = () => post("/api/controls", { clear: target });
+      row.append(label, trig, learn, x);
+      box.appendChild(row);
+    }
+    list.append(h, box);
+  };
+  group("Knobs", patchInfo.knobs.map((k) => [k, KNOB_NAMES[k] || k, true]));
+  group("Presets", patchInfo.presets.map((p) => p.name).concat(s.own_presets).map((n) => ["preset:" + n, n]));
+  group("Voice modes", patchInfo.modes.map((m) => ["mode:" + m, MODE_NAMES[m] || m]));
+}
+
+$("knob-mode").onchange = (e) => post("/api/controls", { knob_mode: e.target.value });
+$("reset-controls").onclick = () => post("/api/controls", { reset: true });
+$("save-preset").onsubmit = async (e) => {
+  e.preventDefault();
+  const name = $("preset-name").value.trim();
+  if (!name) { toast("Type a name for the preset first."); return; }
+  if (await post("/api/preset", { action: "save", name })) $("preset-name").value = "";
+};
+$("delete-preset").onclick = () => { if (state) post("/api/preset", { action: "delete", name: state.patch.name }); };
 
 // Sliders send their value while they move, at most 20 times a second
 let pending = null, sending = false;

@@ -87,6 +87,11 @@
       <svg class="wave" id="wave" viewBox="0 0 240 56" preserveAspectRatio="none" aria-hidden="true"><path id="wave-path"/></svg>
     </div>
     <div class="chips" id="presets" role="group" aria-label="Presets"></div>
+    <form class="save-preset" id="save-preset">
+      <input id="preset-name" maxlength="40" placeholder="Name for this sound" aria-label="Preset name">
+      <button class="ghost" type="submit">Save as preset</button>
+      <button class="ghost" type="button" id="delete-preset" hidden>Delete preset</button>
+    </form>
     <div class="sound-grid">
       <div class="group">
         <h3>Pulse</h3>
@@ -147,6 +152,22 @@
 
   <h3>Keyboard</h3>
   <p class="help" id="kb-text"></p>
+
+  <h3>Knobs and pads</h3>
+  <p class="help">Press Learn, then turn the knob or press the pad that should do it. The pad buttons CC and Prog Change work too.</p>
+  <p class="help last-control" id="last-control"></p>
+  <div class="controls" id="control-list"></div>
+  <div class="knob-mode">
+    <label for="knob-mode">Knobs send</label>
+    <select id="knob-mode">
+      <option value="absolute">A position (0 to 127)</option>
+      <option value="relative">Steps up and down</option>
+      <option value="relative_reversed">Steps, the other way round</option>
+    </select>
+  </div>
+  <div class="actions">
+    <button class="ghost" id="reset-controls">Use defaults</button>
+  </div>
 
   <h3>App</h3>
   <div class="actions">

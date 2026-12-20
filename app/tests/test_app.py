@@ -10,7 +10,7 @@ import unittest
 import urllib.error
 import urllib.request
 
-from app import patches, pins
+from app import controls, patches, pins
 from app.board import BoardError
 from app.engine import Engine, EngineError
 from app.midi import Translator
@@ -384,6 +384,157 @@ class EngineTests(unittest.TestCase):
         settle(self.engine)
         self.assertEqual(len(board.sounds()), 2)
 
+    def test_knobs_and_pads(self):
+        board = self.connect()
+        snap = self.engine.snapshot()["controls"]
+        self.assertEqual(snap["map"]["width"], "cc:1:70")
+        self.assertEqual(snap["map"]["preset:Pluck"], "note:10:39")
+        # A knob changes the sound, without touching held notes
+        self.engine.midi_message(0x90, 60, 100)
+        self.engine.midi_message(0xB0, 70, 0)
+        settle(self.engine)
+        snap = self.engine.snapshot()
+        self.assertEqual((snap["patch"]["width"], snap["patch"]["name"]), (1, "Custom"))
+        self.assertEqual(board.sounds()[-1], "W 10 0 0 0 0 50 0")
+        self.assertEqual(snap["held"], [60])
+        self.assertEqual(snap["controls"]["last"], "cc:1:70=0")
+        # A fast sweep reaches the board as a few lines and ends on the last value
+        count = len(board.sounds())
+        for value in range(1, 128):
+            self.engine.midi_message(0xB0, 70, value)
+        settle(self.engine)
+        time.sleep(0.1)
+        settle(self.engine)
+        self.assertLess(len(board.sounds()) - count, 12)
+        self.assertEqual(board.sounds()[-1], "W 500 0 0 0 0 50 0")
+        self.assertNotEqual((self.engine.settings["patch"] or {}).get("width"), 50)
+        time.sleep(1.2)
+        settle(self.engine)
+        self.assertEqual(self.engine.settings["patch"]["width"], 50)     # saved once it stopped
+        # Pads: a preset, a voice mode, and nothing reaches the notes
+        self.engine.midi_message(0x99, 39, 100)
+        self.engine.midi_message(0x89, 39, 0)
+        settle(self.engine)
+        self.assertEqual(self.engine.snapshot()["patch"]["name"], "Pluck")
+        self.engine.midi_message(0x99, 45, 100)
+        settle(self.engine)
+        self.assertEqual(self.engine.snapshot()["patch"]["mode"], "mono")
+        self.assertFalse([l for l in board.lines() if l.startswith("O ") and "6000" not in l])
+        # They work in Songs mode too, and the song plays on
+        self.engine.call("song", action="play", name="tetris_full")
+        self.engine.midi_message(0x99, 36, 100)
+        settle(self.engine)
+        snap = self.engine.snapshot()
+        self.assertEqual((snap["patch"]["name"], snap["song"]["status"]), ("Square", "playing"))
+
+    def test_learn_clear_and_reset(self):
+        board = self.connect()
+        with self.assertRaises(EngineError):
+            self.engine.call("controls", learn="preset:Nothing")
+        # A knob target takes a controller only; the pedal is never learned
+        self.engine.call("controls", learn="lfo_depth")
+        self.engine.midi_message(0x99, 36, 100)
+        self.engine.midi_message(0xB0, 64, 127)
+        settle(self.engine)
+        self.assertEqual(self.engine.snapshot()["controls"]["learning"], "lfo_depth")
+        self.assertEqual(self.engine.snapshot()["patch"]["name"], "Square")   # the pad still worked
+        self.engine.midi_message(0xB0, 70, 127)      # was the width knob
+        settle(self.engine)
+        snap = self.engine.snapshot()["controls"]
+        self.assertEqual((snap["learning"], snap["map"]["lfo_depth"]), ("", "cc:1:70"))
+        self.assertNotIn("width", snap["map"])
+        self.assertEqual(self.engine.settings["controls"]["lfo_depth"], "cc:1:70")
+        self.engine.midi_message(0xB0, 70, 127)
+        settle(self.engine)
+        self.assertEqual(self.engine.snapshot()["patch"]["lfo_depth"], 25)
+        # A pad in program change mode, and a key of the keyboard
+        self.engine.call("controls", learn="mode:duo")
+        self.engine.midi_message(0xC9, 3, 0)
+        self.engine.call("controls", learn="mode:chord")
+        self.engine.midi_message(0x90, 48, 90)
+        self.engine.midi_message(0x80, 48, 0)
+        settle(self.engine)
+        snap = self.engine.snapshot()
+        self.assertEqual(snap["controls"]["map"]["mode:duo"], "pc:10:3")
+        self.assertEqual(snap["controls"]["map"]["mode:chord"], "note:1:48")
+        self.assertEqual(snap["held"], [])
+        self.assertFalse([l for l in board.lines() if l.startswith("O ")])
+        self.engine.call("controls", clear="mode:duo")
+        self.assertNotIn("mode:duo", self.engine.snapshot()["controls"]["map"])
+        self.engine.call("controls", learn="mode:duo")
+        self.engine.call("controls", learn="")
+        self.assertEqual(self.engine.snapshot()["controls"]["learning"], "")
+        self.engine.call("controls", reset=True)
+        self.assertEqual(self.engine.snapshot()["controls"]["map"], controls.DEFAULT)
+
+    def test_relative_knobs(self):
+        self.connect()
+        with self.assertRaises(EngineError):
+            self.engine.call("controls", knob_mode="sideways")
+        self.engine.call("controls", knob_mode="relative")
+        for _ in range(3):
+            self.engine.midi_message(0xB0, 74, 1)        # LFO depth: small steps add up
+        settle(self.engine)
+        self.assertEqual(self.engine.snapshot()["patch"]["lfo_depth"], 1)
+        for _ in range(70):
+            self.engine.midi_message(0xB0, 74, 1)
+        settle(self.engine)
+        self.assertEqual(self.engine.snapshot()["patch"]["lfo_depth"], 25)
+        self.engine.midi_message(0xB0, 74, 127)
+        self.engine.midi_message(0xB0, 74, 127)
+        self.engine.midi_message(0xB0, 74, 127)
+        settle(self.engine)
+        self.assertEqual(self.engine.snapshot()["patch"]["lfo_depth"], 24)
+        self.engine.call("controls", knob_mode="relative_reversed")
+        for _ in range(3):
+            self.engine.midi_message(0xB0, 74, 127)
+        settle(self.engine)
+        self.assertEqual(self.engine.snapshot()["patch"]["lfo_depth"], 25)
+
+    def test_own_presets(self):
+        self.connect()
+        self.engine.call("patch", values={"width": 7, "mode": "mono"})
+        for bad in ("", "  ", "Square", "Custom"):
+            with self.assertRaises(EngineError):
+                self.engine.call("preset", action="save", name=bad)
+        self.assertEqual(self.engine.call("preset", action="save", name=" Reed ")["patch"]["name"], "Reed")
+        self.assertEqual(self.engine.snapshot()["own_presets"], ["Reed"])
+        self.assertEqual(self.engine.settings["presets"][0]["width"], 7)
+        self.engine.call("patch", preset="Square")
+        self.engine.call("patch", values={"width": 9})
+        self.engine.call("preset", action="save", name="Reed")          # the same name replaces
+        self.assertEqual(len(self.engine.settings["presets"]), 1)
+        self.engine.call("patch", preset="Square")
+        self.assertEqual(self.engine.call("patch", preset="Reed")["patch"]["width"], 9)
+        self.assertEqual(self.engine.call("patch", values={"width": 10})["patch"]["name"], "Custom")
+        # On a pad, then deleted: the pad is freed
+        self.engine.call("controls", learn="preset:Reed")
+        self.engine.midi_message(0x99, 60, 100)
+        settle(self.engine)
+        self.assertEqual(self.engine.snapshot()["patch"]["name"], "Custom")
+        self.engine.midi_message(0x99, 60, 100)
+        settle(self.engine)
+        self.assertEqual(self.engine.snapshot()["patch"]["name"], "Reed")
+        self.engine.call("preset", action="delete", name="Reed")
+        snap = self.engine.snapshot()
+        self.assertEqual((snap["own_presets"], snap["patch"]["name"]), ([], "Custom"))
+        self.assertNotIn("preset:Reed", snap["controls"]["map"])
+        with self.assertRaises(EngineError):
+            self.engine.call("preset", action="delete", name="Reed")
+
+    def test_own_presets_and_controls_are_restored(self):
+        self.engine.stop()
+        own = dict(patches.DEFAULT, name="Reed", width=9)
+        self.engine = make_engine(presets=[own, dict(own, name="Square"), "junk"],
+                                  controls={"preset:Reed": "note:10:40", "width": "note:1:5",
+                                            "preset:Gone": "cc:1:3", "mode:poly": "cc:1:64",
+                                            "detune": "cc:1:300", "mode:mono": "note:10:40"},
+                                  knob_mode="relative")
+        snap = self.engine.snapshot()
+        self.assertEqual(snap["own_presets"], ["Reed"])
+        self.assertEqual(snap["controls"]["map"], {"preset:Reed": "note:10:40"})
+        self.assertEqual(snap["controls"]["knob_mode"], "relative")
+
     def test_keyboard_is_ignored_in_songs_mode(self):
         board = self.connect()
         self.engine.call("mode", mode="songs")
@@ -529,6 +680,15 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(self.engine.snapshot()["patch"]["name"], "Custom")
         status, body = self.request("/api/patches")
         self.assertEqual(json.loads(body)["presets"][0]["name"], "Square")
+        self.assertEqual(json.loads(body)["knobs"][0], "width")
+        self.assertEqual(self.request("/api/preset", {"action": "save", "name": "Mine"})[0], 200)
+        self.assertEqual(self.request("/api/preset", {"action": "save", "name": "Organ"})[0], 409)
+        self.assertEqual(self.request("/api/preset", {"action": "delete", "name": "Mine"})[0], 200)
+        self.assertEqual(self.request("/api/controls", {"learn": "width"})[0], 200)
+        self.assertEqual(self.engine.snapshot()["controls"]["learning"], "width")
+        self.assertEqual(self.request("/api/controls", {"learn": ["x"]})[0], 409)
+        self.assertEqual(self.request("/api/controls", {"clear": ["x"]})[0], 409)
+        self.assertEqual(self.request("/api/controls", {"reset": True, "knob_mode": "relative"})[0], 200)
         self.assertEqual(self.request("/api/board", {"action": "release"})[0], 200)
         self.assertEqual(self.request("/api/nothing", {})[0], 404)
 

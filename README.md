@@ -82,7 +82,21 @@ A buzzer plays a pulse wave. Its only controls are pitch and pulse width, so the
 | Width LFO | Sweeps the width up and down around Width: depth, rate, and a delay before it starts. A slow sweep sounds like a chorus. |
 | Voices | **Poly**: one buzzer per key. **Mono**: one key at a time. **Unison**: one key on several detuned buzzers. **Duo**: two detuned buzzers per key. **Chord**: each key plays a chord. |
 
-The pulse settings apply to songs too; voice modes apply to Free play only. The last sound used is kept in `settings.json`. The presets are in `app/patches.py`.
+The pulse settings apply to songs too; voice modes apply to Free play only. The last sound used is kept in `settings.json`. The built-in presets are in `app/patches.py`. "Save as preset" keeps the current sound under a name of your own; your presets are stored in `settings.json`.
+
+### Knobs and pads
+
+The keyboard's knobs and pads control the sound, in Free play and in Songs:
+
+| Control | Does |
+|---|---|
+| Knobs 1–8 | Width, Touch, Attack start width, Attack time, LFO depth, LFO rate, LFO delay, Detune |
+| Pads 1–8, bank A | The first eight presets |
+| Pads 1–5, bank B | Voice mode: Poly, Mono, Unison, Duo, Chord |
+
+This assumes the numbers usually quoted for the MPK mini: knobs on controllers 70–77 of channel 1, pads on channel 10 from note 36 (bank B from note 44). If your keyboard sends something else, open Settings, find the row under "Knobs and pads", press **Learn** and move the control. "Last received" shows what the keyboard sent. Pads in CC or Prog Change mode can be learned too, and so can any preset of your own.
+
+Knobs are read as a position from 0 to 127. If a knob is set to relative mode on the keyboard, choose "Steps up and down" under "Knobs send" (or "the other way round" if it runs backwards).
 
 The PC sends the sound to the board once and the board moves the width itself, 100 times a second. Voice modes are worked out on the PC, which tells the board which buzzer plays which pitch.
 
@@ -99,7 +113,7 @@ Measured on this ESP32 with `tools/bench_board.py` and `tools/bench_board2.py`:
 | Changing the pitch of a sounding note in place | Fails with "out of PWM timers" after about 60 changes when buzzers share a pitch, so every pitch change restarts the note |
 | Songs with the LFO running | Same worst case (about 10 ms late); typical lateness rises from about 4 ms to 8 ms |
 
-How loud each width is, and whether restarting a note for a pitch change clicks, can only be judged by ear.
+Judged by ear: the volume is the same at every width, so width changes the tone only. A single pitch change is clean, but a slow pitch bend crackles, because the note restarts many times a second.
 
 ## Settings file
 
@@ -141,6 +155,7 @@ Quit the app or release the port before running the board tools.
 | `app/engine.py` | The one thread that owns the board: modes, keyboard, song clock, connection states |
 | `app/board.py`, `app/midi.py` | Serial link; Windows MIDI input and MIDI-to-command translation |
 | `app/patches.py` | Presets, the sound sent to the board, and the voice modes |
+| `app/controls.py` | Which knob or pad does what |
 | `app/songs.py` | Song folder, compile through `music_board`, sequencer |
 | `music_board/` | Song loader and compiler (`player.py` and what it imports), and the `musics` folder |
 | `app/pins.py`, `app/settings.py` | Pin rules; stored settings |

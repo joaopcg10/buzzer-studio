@@ -16,7 +16,7 @@ import queue
 import threading
 import time
 
-from . import patches
+from . import controls, patches
 from . import pins as pin_rules
 from .board import Board, BoardError, find_port, port_is_free
 from .midi import MidiIn, Translator, find_input, input_names
@@ -25,6 +25,9 @@ from .songs import Sequencer
 TEST_HZ = 880
 TEST_MS = 300
 FREE_CHECKS_BEFORE_RECONNECT = 5     # watcher ticks, one per second
+KNOB_SEND_S = 0.03                   # a turning knob sends the sound this often
+KNOB_SAVE_S = 1.0                    # and is saved once it has stopped
+MAX_OWN_PRESETS = 40
 
 
 class EngineError(Exception):
@@ -80,6 +83,22 @@ class Engine:
         self.pedal = False
         self.patch = patches.clean(settings["patch"])
         self.alloc = patches.Allocator(self.buzzers, self.patch)
+        self.own_presets = []
+        for p in settings["presets"] if isinstance(settings["presets"], list) else []:
+            p = patches.clean(p)
+            if not self._preset(p["name"]) and p["name"] != "Custom":
+                self.own_presets.append(p)
+
+        # Knobs and pads
+        self.controls = controls.clean(settings["controls"], self._valid_target)
+        self.knob_mode = settings["knob_mode"] if settings["knob_mode"] in controls.KNOB_MODES \
+            else "absolute"
+        self.learning = ""                 # the target waiting for a knob or pad
+        self.last_control = ""             # the last control message, for the page
+        self._knob_raw = {}                # target -> value before rounding
+        self._sound_sent = 0.0             # perf_counter of the last W line
+        self._sound_pending = False
+        self._save_at = None               # perf_counter to save the patch at
 
         # Song
         self.seq = None
@@ -146,6 +165,9 @@ class Engine:
                       else self.alloc.voice_notes() if self.mode == "free"
                       else [None] * len(self.pins),
             "patch": self.patch,
+            "own_presets": [p["name"] for p in self.own_presets],
+            "controls": {"map": dict(self.controls), "learning": self.learning,
+                         "last": self.last_control, "knob_mode": self.knob_mode},
             "free_hint": self.alloc.describe(),
             "song": {"name": song.name if song else "",
                      "title": song.title if song else "",
@@ -174,6 +196,8 @@ class Engine:
             wait = 0.25
             if self._timers:
                 wait = max(0.0, min(wait, self._timers[0][0] - time.perf_counter()))
+            if self._sound_pending:
+                wait = max(0.0, min(wait, self._sound_sent + KNOB_SEND_S - time.perf_counter()))
             try:
                 return self._q.get(timeout=wait) if wait > 0 else self._q.get_nowait()
             except queue.Empty:
@@ -218,6 +242,11 @@ class Engine:
                 self._stop_song()
         while self._timers and self._timers[0][0] <= now:
             self._send(self._timers.pop(0)[1])
+        if self._sound_pending and now - self._sound_sent >= KNOB_SEND_S:
+            self._send_sound(now)
+        if self._save_at is not None and now >= self._save_at:
+            self._save_at = None
+            self.settings.set("patch", self.patch)
         if self.board and now - self._last_poll > 0.05:
             self._last_poll = now
             self._poll_board(now)
@@ -372,6 +401,8 @@ class Engine:
         self.pedal = False
 
     def _on_midi(self, status, d1, d2):
+        if self._on_control(status, d1, d2):
+            return
         if self.mode != "free":
             return
         kind = status & 0xF0
@@ -389,6 +420,105 @@ class Engine:
         for line in self.translator.translate(status, d1, d2):
             lines += self.alloc.feed(line)
         self._send(lines)
+
+    # --- knobs and pads --------------------------------------------------
+
+    def _preset(self, name):
+        """A copy of the built-in or own preset with this name, or None"""
+        for p in self.own_presets:
+            if p["name"] == name:
+                return dict(p)
+        return patches.preset(name)
+
+    def _valid_target(self, target):
+        kind, _, name = target.partition(":")
+        return (target in controls.KNOBS
+                or (kind == "mode" and name in patches.MODES)
+                or (kind == "preset" and self._preset(name) is not None))
+
+    def _on_control(self, status, d1, d2):
+        """True if the message was a mapped knob or pad, or was learned:
+        it then goes no further"""
+        found = controls.trigger_of(status, d1, d2)
+        if found is None:
+            return False
+        trigger, value = found
+        kind = trigger.split(":")[0]
+        channel = (status & 0x0F) + 1
+        target = self.learning
+        if target and controls.fits(target, trigger) \
+                and (value > 0 or target in controls.KNOBS) \
+                and (kind != "note" or (channel, d1) not in self.translator.sounding):
+            # One trigger does one thing, and a target has one trigger
+            self.controls = {t: g for t, g in self.controls.items() if g != trigger}
+            self.controls[target] = trigger
+            self.settings.set("controls", self.controls)
+            self.learning = ""
+            self.last_control = "{}={}".format(trigger, value)
+            return True
+        target = next((t for t, g in self.controls.items() if g == trigger), None)
+        if kind == "note":
+            # Keys are not controls, unless one was learned. Pads are shown
+            # even when they do nothing yet.
+            shown = value > 0 and (target is not None or channel in self.translator.ignore)
+        else:
+            shown = not (kind == "cc" and d1 == controls.SUSTAIN)
+        if shown:
+            self.last_control = "{}={}".format(trigger, value)
+        if target is None:
+            return False
+        if target in controls.KNOBS:
+            self._knob(target, value)
+        elif value > 0:
+            try:
+                if target.startswith("mode:"):
+                    self._cmd_patch(values={"mode": target[5:]})
+                else:
+                    self._cmd_patch(preset=target[7:])
+            except EngineError:
+                pass                         # a preset that is gone
+        return True
+
+    def _knob(self, target, value):
+        current = self._knob_raw.get(target)
+        if current is None or patches.clean({target: current}, self.patch) != self.patch:
+            current = self.patch[target]     # changed elsewhere since
+        raw = controls.knob_value(target, current, value, self.knob_mode)
+        self._knob_raw[target] = raw
+        patch = patches.clean({target: raw}, self.patch)
+        if patch == self.patch:
+            return
+        self._name(patch)
+        self._use_patch(patch)
+        # Knobs send many messages a second: the board gets the latest
+        # sound at a steady rate, and the file is written once at the end
+        now = time.perf_counter()
+        self._save_at = now + KNOB_SAVE_S
+        if now - self._sound_sent >= KNOB_SEND_S:
+            self._send_sound(now)
+        else:
+            self._sound_pending = True
+
+    def _send_sound(self, now):
+        self._sound_pending = False
+        self._sound_sent = now
+        self._send([patches.sound_line(self.patch)])
+
+    def _name(self, patch):
+        """A changed preset is no longer that preset"""
+        if self._preset(patch["name"]) != patch:
+            patch["name"] = "Custom"
+
+    def _use_patch(self, patch):
+        old = self.patch
+        self.patch = patch
+        if any(patch[k] != old[k] for k in ("mode", "unison", "chord")):
+            # The buzzers are shared differently: start from silence
+            if self.mode == "free":
+                self._silence_keys()
+            self.alloc = patches.Allocator(self.buzzers, patch)
+        else:
+            self.alloc.patch = patch         # detune and legato: from the next note
 
     # --- songs -----------------------------------------------------------
 
@@ -473,26 +603,70 @@ class Engine:
     def _cmd_patch(self, preset=None, values=None):
         """Choose a preset, or change some values of the current patch"""
         if preset is not None:
-            patch = patches.preset(preset)
+            patch = self._preset(preset)
             if patch is None:
                 raise EngineError("There is no preset called '{}'.".format(preset))
         else:
             patch = patches.clean(values, self.patch)
             if patch != self.patch and not (isinstance(values, dict) and "name" in values):
-                if patches.preset(patch["name"]) != patch:
-                    patch["name"] = "Custom"
-        old = self.patch
-        self.patch = patch
-        if any(patch[k] != old[k] for k in ("mode", "unison", "chord")):
-            # The buzzers are shared differently: start from silence
-            if self.mode == "free":
-                self._silence_keys()
-            self.alloc = patches.Allocator(self.buzzers, patch)
-        else:
-            self.alloc.patch = patch         # detune and legato: from the next note
-        self._send([patches.sound_line(patch)])
+                self._name(patch)
+        self._use_patch(patch)
+        self._send_sound(time.perf_counter())
+        self._save_at = None
         self.settings.set("patch", patch)
         return {"patch": patch}
+
+    def _cmd_preset(self, action, name):
+        """Keep the current sound as a preset of your own, or delete one"""
+        name = name.strip()[:40]
+        own = [p for p in self.own_presets if p["name"] != name]
+        if action == "save":
+            if not name:
+                raise EngineError("Give the preset a name.")
+            if name == "Custom" or patches.preset(name):
+                raise EngineError("'{}' is a built-in name. Choose another.".format(name))
+            if len(own) >= MAX_OWN_PRESETS:
+                raise EngineError("That is the most presets that can be kept. Delete one first.")
+            patch = dict(self.patch, name=name)
+            own.append(dict(patch))
+        elif action == "delete":
+            if len(own) == len(self.own_presets):
+                raise EngineError("'{}' is not one of your presets.".format(name))
+            patch = dict(self.patch)
+            if patch["name"] == name:
+                patch["name"] = "Custom"
+            if self.controls.pop("preset:" + name, None):
+                self.settings.set("controls", self.controls)
+            if self.learning == "preset:" + name:
+                self.learning = ""
+        else:
+            raise EngineError("Unknown preset action.")
+        self.own_presets = own
+        self.patch = self.alloc.patch = patch
+        self._save_at = None
+        self.settings.set("presets", own)
+        self.settings.set("patch", patch)
+        return {"patch": patch}
+
+    def _cmd_controls(self, learn=None, clear=None, reset=False, knob_mode=None):
+        if learn is not None:
+            if learn and not (isinstance(learn, str) and self._valid_target(learn)):
+                raise EngineError("That cannot be put on a knob or pad.")
+            self.learning = learn or ""
+        if clear is not None:
+            if self.controls.pop(clear, None):
+                self.settings.set("controls", self.controls)
+        if reset:
+            self.learning = ""
+            self.controls = controls.clean(None, self._valid_target)
+            self.settings.set("controls", self.controls)
+        if knob_mode is not None:
+            if knob_mode not in controls.KNOB_MODES:
+                raise EngineError("Unknown knob mode.")
+            self.knob_mode = knob_mode
+            self.settings.set("knob_mode", knob_mode)
+        return {}
+
 
     def _silence_keys(self):
         self.held.clear()
@@ -533,6 +707,8 @@ class Engine:
 
     def _shutdown(self):
         self.song_status = "stopped"
+        if self._save_at is not None:
+            self.settings.set("patch", self.patch)
         if self.midi:
             self.midi.close()
             self.midi = None
