@@ -49,7 +49,8 @@ Then press **Reconnect** in Settings. Nothing else on the board is changed, so a
 |---|---|
 | Board indicator | Connected / not found / port in use by another program / released / synth missing or out of date |
 | Keyboard indicator | Connected, with its name, or not found |
-| Free play | Lights the keys you hold; shows pitch bend and sustain. Up to as many notes at once as there are buzzers; one more replaces the note held longest. Pads (MIDI channel 10) are ignored. |
+| Free play | Lights the keys you hold; shows pitch bend, sustain and the note on each buzzer. How many notes play at once depends on the voice mode. Pads (MIDI channel 10) are ignored. |
+| Sound | Presets, pulse settings and voice mode; see below |
 | Songs | Every `.json` in `music_board\musics`. Play, pause, resume, stop. One tile per buzzer shows the note it is sounding. The keyboard is ignored in this mode. |
 | Settings | Buzzer pins (add, remove, test beep, apply, back to defaults), release or reconnect the port, quit |
 
@@ -68,6 +69,37 @@ A song with more voices than there are buzzers still plays; the list says how ma
 | At most 8 | The ESP32 has 8 PWM timers; each sounding pitch needs one |
 
 The pins are stored in `settings.json` on the PC and sent to the board each time it connects. `music_board\config.py` is not changed.
+
+## Sound
+
+A buzzer plays a pulse wave. Its only controls are pitch and pulse width, so the sound is shaped with the width.
+
+| Control | Effect |
+|---|---|
+| Width | Pulse width of a held note. 50% is hollow, 25% brighter, 12% thin; under about 6% it mostly gets quieter. |
+| Touch | How far a soft key press narrows the pulse. 0 ignores how hard you play. |
+| Attack | Start width and time: each note starts at one width and moves to Width. Wide to narrow gives a pluck, narrow to wide a swell. |
+| Width LFO | Sweeps the width up and down around Width: depth, rate, and a delay before it starts. A slow sweep sounds like a chorus. |
+| Voices | **Poly**: one buzzer per key. **Mono**: one key at a time. **Unison**: one key on several detuned buzzers. **Duo**: two detuned buzzers per key. **Chord**: each key plays a chord. |
+
+The pulse settings apply to songs too; voice modes apply to Free play only. The last sound used is kept in `settings.json`. The presets are in `app/patches.py`.
+
+The PC sends the sound to the board once and the board moves the width itself, 100 times a second. Voice modes are worked out on the PC, which tells the board which buzzer plays which pitch.
+
+### What the board can do (measured)
+
+Measured on this ESP32 with `tools/bench_board.py` and `tools/bench_board2.py`:
+
+| Question | Result |
+|---|---|
+| Changing the width of a sounding note | 24 µs, and the pin gives the width asked for within about 0.5 percentage points from 50% down to 0.1% |
+| Starting a note (new PWM) | 0.28 ms |
+| Moving the width of 6 notes in one step | 0.2 ms; steps every 5 ms were never more than 1 ms late |
+| Pitch | Whole Hz only: exact up to about 500 Hz, 2–5 Hz off above 1 kHz. Detune is therefore sent in whole Hz, at least 1 Hz per buzzer. |
+| Changing the pitch of a sounding note in place | Fails with "out of PWM timers" after about 60 changes when buzzers share a pitch, so every pitch change restarts the note |
+| Songs with the LFO running | Same worst case (about 10 ms late); typical lateness rises from about 4 ms to 8 ms |
+
+How loud each width is, and whether restarting a note for a pitch change clicks, can only be judged by ear.
 
 ## Settings file
 
@@ -95,9 +127,11 @@ Measured on this board with `tools/timing_check.py`: chords start within about 2
 | `.venv\Scripts\python.exe -m unittest discover -s app/tests -t .` | Desktop tests, no hardware |
 | `.venv\Scripts\python.exe tools\selftest.py` | Checks the synth on the board. Makes sound; briefly drives pins 26 and 27. |
 | `.venv\Scripts\python.exe tools\timing_check.py --load` | Measures song timing on the board |
+| `.venv\Scripts\python.exe tools\timing_check.py --preset Wobble` | The same with a preset's sound |
 | `.venv\Scripts\python.exe tools\upload_firmware.py` | Copies `synth.py` to the board |
+| `.venv\Scripts\python.exe -m mpremote connect COM5 run tools\bench_board.py` | Times the board's PWM calls (also `bench_board2.py`). Makes sound. |
 
-Quit the app or release the port before running the three board tools.
+Quit the app or release the port before running the board tools.
 
 ## Layout
 
@@ -106,6 +140,7 @@ Quit the app or release the port before running the three board tools.
 | `firmware/synth.py` | The program on the board; its header lists every command |
 | `app/engine.py` | The one thread that owns the board: modes, keyboard, song clock, connection states |
 | `app/board.py`, `app/midi.py` | Serial link; Windows MIDI input and MIDI-to-command translation |
+| `app/patches.py` | Presets, the sound sent to the board, and the voice modes |
 | `app/songs.py` | Song folder, compile through `music_board`, sequencer |
 | `music_board/` | Song loader and compiler (`player.py` and what it imports), and the `musics` folder |
 | `app/pins.py`, `app/settings.py` | Pin rules; stored settings |

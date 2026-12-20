@@ -14,6 +14,7 @@ DEFAULTS = {
     "http_port": 8765,
     "min_note": 36,             # lower keys are moved up by octaves
     "transpose": 0,
+    "patch": None,              # the sound and voice mode last used
 }
 
 

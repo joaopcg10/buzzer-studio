@@ -65,6 +65,68 @@ def main():
         check("out-of-range T lines are ignored", hz == [0, 0, 0, 0, 0, 440], hz)
         board.send(["X"])
 
+        # --- O, as free play uses it ------------------------------------
+        board.send(["O 0 6900 100", "O 1 6900 100 3", "O 2 6950 100"])
+        notes, hz = board.state()
+        check("O sounds a pitch, a detuned one and a quarter tone",
+              hz[:3] == [440, 443, 453] and notes[:3] == [-3, -3, -3], (notes, hz))
+        board.send(["B 4096"])
+        _, hz = board.state()
+        check("pitch bend moves O voices and keeps the detune",
+              hz[:3] == [466, 469, 480], hz)
+        board.send(["B 0", "O 0 7200 0"])
+        _, hz = board.state()
+        check("O with velocity 0 changes the pitch", hz[0] == 523, hz)
+        board.send(["T 1 0", "O 9 6900 100", "O 0 99999 100"])
+        _, hz = board.state()
+        check("T 0 ends an O voice; bad O lines are ignored",
+              hz == [523, 0, 453, 0, 0, 0], hz)
+        board.send(["X"])
+
+        # --- W: pulse width, velocity, attack, LFO ----------------------
+        def near(a, b, slack=4):
+            return abs(a - b) <= slack
+
+        board.send(["W 250 0 0 0 0 50 0", "O 0 6900 127", "O 1 6900 40"])
+        w = board.widths()
+        check("W sets the pulse width", near(w[0], 250) and near(w[1], 250) and w[2] == 0, w)
+        board.send(["W 125 0 0 0 0 50 0"])
+        w = board.widths()
+        _, hz = board.state()
+        check("W changes sounding notes without restarting them",
+              near(w[0], 125) and near(w[1], 125) and hz[:2] == [440, 440], (w, hz))
+        board.send(["W 400 100 0 0 0 50 0"])
+        w = board.widths()
+        check("velocity narrows the pulse of a soft note",
+              near(w[0], 400) and near(w[1], 400 * 40 * 40 // 16129), w)
+        board.send(["X", "W 100 0 500 400 0 50 0", "O 0 6900 127"])
+        first = board.widths()[0]
+        time.sleep(0.2)
+        middle = board.widths()[0]
+        time.sleep(0.4)
+        last = board.widths()[0]
+        check("attack: the width moves from 50% to 10% in 0.4 s",
+              first > 400 and 200 < middle < 400 and near(last, 100), (first, middle, last))
+        board.send(["X", "W 250 0 0 0 150 40 0", "O 0 6900 127", "O 1 7200 127"])
+        seen = []
+        for _ in range(40):
+            seen.append(board.widths()[0])
+            time.sleep(0.01)
+        check("LFO sweeps the width between 10% and 40%",
+              near(min(seen), 100, 15) and near(max(seen), 400, 15), (min(seen), max(seen)))
+        _, hz = board.state()
+        check("the pitches stay put while the LFO runs", hz[:2] == [440, 523], hz)
+        board.send(["W 250 0 0 0 150 40 500", "O 0 6900 127"])
+        time.sleep(0.2)
+        early = board.widths()[0]
+        check("LFO delay holds the width at first", near(early, 250), early)
+        board.errors.clear()
+        board.send(["W 0 0 0 0 0 50 0", "W 250 0 0 0 0 0 0", "W 250"])
+        time.sleep(0.05)
+        board.poll()
+        check("out-of-range W lines are refused", len(board.errors) == 2, board.errors)
+        board.send(["X"])
+
         # --- K ----------------------------------------------------------
         board.send(["T 0 300", "T 3 500"])
         check("pin change while notes sound", board.set_pins([18, 19, 21, 25, 32]) == 5)
@@ -98,18 +160,26 @@ def main():
         check("back to six pins", board.set_pins(PINS) == 6)
 
         # --- endurance --------------------------------------------------
+        # with an attack and a fast LFO running, as the busiest case
         rng = random.Random(7)
         board.errors.clear()
+        board.send(["W 250 50 500 80 200 120 0"])
         for i in range(6000):
             voice = rng.randrange(6)
             hz = rng.choice([0, 0, rng.randrange(65, 2100)])
-            board.send(["T {} {}".format(voice, hz)])
+            if i % 3:
+                board.send(["T {} {}".format(voice, hz)])
+            else:
+                board.send(["O {} {} {} {}".format(voice, rng.randrange(3600, 9600),
+                                                   rng.randrange(1, 128), rng.randrange(-5, 6))
+                            if hz else "T {} 0".format(voice)])
             time.sleep(0.003)
             if i % 300 == 0:
                 board.poll()
         board.send(["X"])
         notes, hz = board.state(timeout=10)
-        check("6000 random T events: no errors, nothing stuck",
+        board.send(["W 500 0 0 0 0 50 0"])
+        check("6000 random T and O events with LFO: no errors, nothing stuck",
               not any(hz) and not board.errors and not board.stopped,
               (hz, board.errors[:3]))
 

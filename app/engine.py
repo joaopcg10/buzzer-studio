@@ -16,6 +16,7 @@ import queue
 import threading
 import time
 
+from . import patches
 from . import pins as pin_rules
 from .board import Board, BoardError, find_port, port_is_free
 from .midi import MidiIn, Translator, find_input, input_names
@@ -77,6 +78,8 @@ class Engine:
         self.held = set()
         self.bend = 0
         self.pedal = False
+        self.patch = patches.clean(settings["patch"])
+        self.alloc = patches.Allocator(self.buzzers, self.patch)
 
         # Song
         self.seq = None
@@ -140,7 +143,10 @@ class Engine:
             "pedal": self.pedal,
             "voices": [hz_to_note(hz) for hz in seq.voice_hz]
                       if seq and self.song_status == "playing"
+                      else self.alloc.voice_notes() if self.mode == "free"
                       else [None] * len(self.pins),
+            "patch": self.patch,
+            "free_hint": self.alloc.describe(),
             "song": {"name": song.name if song else "",
                      "title": song.title if song else "",
                      "status": self.song_status,
@@ -269,6 +275,7 @@ class Engine:
         self._timers = []
         self._stop_song()
         self.translator.sounding.clear()
+        self.alloc.reset()
 
     def _connect(self, port):
         self._want_connect = False
@@ -303,6 +310,8 @@ class Engine:
         self._ping_sent = time.perf_counter()
         self.translator.sounding.clear()
         self.held.clear()
+        self.alloc = patches.Allocator(self.buzzers, self.patch)
+        self._send([patches.sound_line(self.patch)])
 
     def _on_devices(self, ports, midi_names):
         # --- board ---
@@ -356,6 +365,7 @@ class Engine:
         if self.held or self.translator.sounding:
             self.held.clear()
             self.translator.sounding.clear()
+            self.alloc.reset()
             if self.mode == "free":
                 self._send(["X"])
         self.bend = 0
@@ -374,7 +384,11 @@ class Engine:
                 self.bend = ((d2 << 7) | d1) - 8192
             elif kind == 0xB0 and d1 == 64:
                 self.pedal = d2 >= 64
-        self._send(self.translator.translate(status, d1, d2))
+        # The translator knows MIDI; the allocator picks the buzzers
+        lines = []
+        for line in self.translator.translate(status, d1, d2):
+            lines += self.alloc.feed(line)
+        self._send(lines)
 
     # --- songs -----------------------------------------------------------
 
@@ -396,12 +410,8 @@ class Engine:
             raise EngineError("Unknown mode.")
         if mode != self.mode:
             self._stop_song()
-            self.held.clear()
-            self.translator.sounding.clear()
-            self.bend = 0
-            self.pedal = False
+            self._silence_keys()
             self._timers = []
-            self._send(["X"])
             self.mode = mode
         return {}
 
@@ -455,9 +465,42 @@ class Engine:
                     raise EngineError("The board refused these pins: {}".format(e))
             else:
                 self.buzzers = len(pins)
+            self.alloc = patches.Allocator(self.buzzers, self.patch)
             self.pins = pins
             self.settings.set("pins", pins)
         return {"warnings": warnings}
+
+    def _cmd_patch(self, preset=None, values=None):
+        """Choose a preset, or change some values of the current patch"""
+        if preset is not None:
+            patch = patches.preset(preset)
+            if patch is None:
+                raise EngineError("There is no preset called '{}'.".format(preset))
+        else:
+            patch = patches.clean(values, self.patch)
+            if patch != self.patch and not (isinstance(values, dict) and "name" in values):
+                if patches.preset(patch["name"]) != patch:
+                    patch["name"] = "Custom"
+        old = self.patch
+        self.patch = patch
+        if any(patch[k] != old[k] for k in ("mode", "unison", "chord")):
+            # The buzzers are shared differently: start from silence
+            if self.mode == "free":
+                self._silence_keys()
+            self.alloc = patches.Allocator(self.buzzers, patch)
+        else:
+            self.alloc.patch = patch         # detune and legato: from the next note
+        self._send([patches.sound_line(patch)])
+        self.settings.set("patch", patch)
+        return {"patch": patch}
+
+    def _silence_keys(self):
+        self.held.clear()
+        self.translator.sounding.clear()
+        self.alloc.reset()
+        self.bend = 0
+        self.pedal = False
+        self._send(["X"])
 
     def _cmd_test_pin(self, pin):
         self._need_board()

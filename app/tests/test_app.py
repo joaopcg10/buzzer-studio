@@ -10,7 +10,7 @@ import unittest
 import urllib.error
 import urllib.request
 
-from app import pins
+from app import patches, pins
 from app.board import BoardError
 from app.engine import Engine, EngineError
 from app.midi import Translator
@@ -78,7 +78,11 @@ class FakeBoard:
         self.closed = "silenced" if silence else "closed"
 
     def lines(self):
-        return [line for _, line in self.sent]
+        """What was sent, without the sound settings"""
+        return [line for _, line in self.sent if not line.startswith("W ")]
+
+    def sounds(self):
+        return [line for _, line in self.sent if line.startswith("W ")]
 
 
 def make_engine(**settings):
@@ -189,6 +193,75 @@ class Translate(unittest.TestCase):
         self.assertEqual(t.translate(0x99, 36, 100), [])        # pads: channel 10
 
 
+class Patches(unittest.TestCase):
+    def alloc(self, buzzers=6, **changes):
+        return patches.Allocator(buzzers, patches.clean(changes))
+
+    def play(self, alloc, *lines):
+        out = []
+        for line in lines:
+            out += alloc.feed(line)
+        return out
+
+    def test_clean_and_sound_line(self):
+        patch = patches.clean({"width": 0, "lfo_rate": 99, "mode": "loud", "chord": 5,
+                               "legato": "yes", "attack_ms": 200.4, "extra": 1})
+        self.assertEqual((patch["width"], patch["lfo_rate"], patch["mode"], patch["chord"],
+                          patch["legato"], patch["attack_ms"]), (1, 20, "poly", "major", True, 200))
+        self.assertNotIn("extra", patch)
+        self.assertEqual(patches.clean("nonsense"), patches.DEFAULT)
+        self.assertEqual(patches.sound_line(patches.DEFAULT), "W 500 0 0 0 0 50 0")
+        self.assertEqual(patches.sound_line(patches.preset("Pluck")), "W 100 40 500 140 0 50 0")
+        for p in patches.PRESETS:
+            self.assertEqual(patches.clean(p), p, p["name"])
+
+    def test_poly_steals_the_oldest_and_honours_the_pedal(self):
+        a = self.alloc(3)
+        self.assertEqual(self.play(a, "N 60 90", "N 64 90", "N 67 90"),
+                         ["O 0 6000 90", "O 1 6400 90", "O 2 6700 90"])
+        self.assertEqual(self.play(a, "N 72 90"), ["O 0 7200 90"])
+        self.assertEqual(self.play(a, "F 60"), [])                    # was taken over
+        self.assertEqual(self.play(a, "P 1", "F 64", "F 67"), [])     # held by the pedal
+        self.assertEqual(self.play(a, "N 76 90"), ["O 1 7600 90"])    # a held one goes first
+        self.assertEqual(self.play(a, "P 0"), ["T 2 0"])
+        self.assertEqual(a.voice_notes(), [72, 76, None])
+        self.assertEqual(self.play(a, "B 100", "X"), ["B 100", "X"])
+        self.assertEqual(a.voice_notes(), [None, None, None])
+
+    def test_mono_legato_and_fallback(self):
+        a = self.alloc(mode="mono")
+        self.assertEqual(self.play(a, "N 60 90", "N 64 70"), ["O 0 6000 90", "O 0 6400 0"])
+        self.assertEqual(self.play(a, "F 60"), [])                    # not the sounding key
+        self.assertEqual(self.play(a, "N 67 80", "F 67"), ["O 0 6700 0", "O 0 6400 0"])
+        self.assertEqual(self.play(a, "F 64"), ["T 0 0"])
+        a = self.alloc(mode="mono", legato=False)
+        self.assertEqual(self.play(a, "N 60 90", "N 64 70", "F 64"),
+                         ["O 0 6000 90", "O 0 6400 70", "O 0 6000 90"])
+
+    def test_unison_detune(self):
+        a = self.alloc(mode="unison", unison=4, detune=10)
+        self.assertEqual(self.play(a, "N 69 100"),
+                         ["O 0 6900 100 -4", "O 1 6900 100 -1", "O 2 6900 100 1", "O 3 6900 100 4"])
+        self.assertEqual(self.play(a, "F 69"), ["T 0 0", "T 1 0", "T 2 0", "T 3 0"])
+        # Low notes: 10 cents is under 1 Hz, so each buzzer gets a whole Hz
+        self.assertEqual(self.play(a, "N 36 100")[0], "O 0 3600 100 -2")
+        # More buzzers asked for than there are
+        a = self.alloc(2, mode="unison", unison=5, detune=0)
+        self.assertEqual(self.play(a, "N 69 100"), ["O 0 6900 100", "O 1 6900 100"])
+
+    def test_duo_and_chord(self):
+        a = self.alloc(mode="duo", detune=8)
+        self.assertEqual(self.play(a, "N 69 100", "N 81 100"),
+                         ["O 0 6900 100 -1", "O 1 6900 100 1", "O 2 8100 100 -2", "O 3 8100 100 2"])
+        self.assertEqual(a.slots, 3)
+        a = self.alloc(mode="chord", chord="minor")
+        self.assertEqual(self.play(a, "N 60 100"), ["O 0 6000 100", "O 1 6300 100", "O 2 6700 100"])
+        self.assertEqual(a.voice_notes(), [60, 63, 67, None, None, None])
+        self.assertEqual(self.play(a, "N 62 100", "N 64 100")[-3:],
+                         ["O 0 6400 100", "O 1 6700 100", "O 2 7100 100"])
+        self.assertIn("2 notes at once", a.describe())
+
+
 class EngineTests(unittest.TestCase):
     def setUp(self):
         self.engine = make_engine()
@@ -265,10 +338,51 @@ class EngineTests(unittest.TestCase):
         settle(self.engine)
         snap = self.engine.snapshot()
         self.assertEqual((snap["held"], snap["bend"], snap["pedal"]), ([60], 4096, True))
+        self.assertEqual(snap["voices"], [60, None, None, None, None, None])
         self.engine.midi_message(0x80, 60, 0)
         settle(self.engine)
-        self.assertEqual(board.lines(), ["N 60 100", "B 4096", "P 1", "F 60"])
+        # The pedal holds the note until it is let go
+        self.assertEqual(board.lines(), ["O 0 6000 100", "B 4096"])
         self.assertEqual(self.engine.snapshot()["held"], [])
+        self.engine.midi_message(0xB0, 64, 0)
+        settle(self.engine)
+        self.assertEqual(board.lines()[-1], "T 0 0")
+
+    def test_patch(self):
+        board = self.connect()
+        self.assertEqual(board.sounds(), ["W 500 0 0 0 0 50 0"])     # on connecting
+        with self.assertRaises(EngineError):
+            self.engine.call("patch", preset="Nothing")
+        self.engine.midi_message(0x90, 60, 100)
+        settle(self.engine)
+        # A sound change leaves the held note alone
+        patch = self.engine.call("patch", values={"width": 25, "lfo_depth": 10, "lfo_rate": 2})["patch"]
+        self.assertEqual((patch["name"], patch["width"]), ("Custom", 25))
+        self.assertEqual(board.sent[-1][1], "W 250 0 0 0 100 20 0")
+        self.assertEqual(self.engine.snapshot()["held"], [60])
+        self.assertEqual(self.engine.settings["patch"]["width"], 25)
+        # A voice mode change starts from silence
+        self.engine.call("patch", values={"mode": "unison", "unison": 3, "detune": 10})
+        self.assertEqual(board.lines()[-1], "X")
+        self.assertEqual(self.engine.snapshot()["held"], [])
+        self.engine.midi_message(0x90, 69, 100)
+        settle(self.engine)
+        self.assertEqual(board.lines()[-3:], ["O 0 6900 100 -3", "O 1 6900 100", "O 2 6900 100 3"])
+        self.assertEqual(self.engine.snapshot()["voices"], [69, 69, 69, None, None, None])
+        # Presets replace everything; out-of-range values are brought in
+        self.assertEqual(self.engine.call("patch", preset="Pluck")["patch"]["attack_ms"], 140)
+        self.assertEqual(self.engine.call("patch", values={"width": 900})["patch"]["width"], 50)
+
+    def test_patch_is_restored_and_resent(self):
+        self.engine.stop()
+        self.engine = make_engine(patch={"width": 12, "mode": "mono", "junk": 1})
+        board = self.connect()
+        self.assertEqual(board.sounds(), ["W 120 0 0 0 0 50 0"])
+        self.assertEqual(self.engine.snapshot()["patch"]["mode"], "mono")
+        board.stopped = True                  # the synth restarted on the board
+        time.sleep(0.2)
+        settle(self.engine)
+        self.assertEqual(len(board.sounds()), 2)
 
     def test_keyboard_is_ignored_in_songs_mode(self):
         board = self.connect()
@@ -408,6 +522,13 @@ class ServerTests(unittest.TestCase):
         self.assertIn("serial link", json.loads(body)["error"])
         self.assertEqual(self.request("/api/settings", {"pins": [18, 19]})[0], 200)
         self.assertEqual(self.request("/api/test-pin", {"pin": 18})[0], 200)
+        status, body = self.request("/api/patch", {"preset": "Strings"})
+        self.assertEqual((status, json.loads(body)["patch"]["mode"]), (200, "duo"))
+        self.assertEqual(self.request("/api/patch", {"preset": "None"})[0], 409)
+        self.assertEqual(self.request("/api/patch", {"values": {"width": 20}})[0], 200)
+        self.assertEqual(self.engine.snapshot()["patch"]["name"], "Custom")
+        status, body = self.request("/api/patches")
+        self.assertEqual(json.loads(body)["presets"][0]["name"], "Square")
         self.assertEqual(self.request("/api/board", {"action": "release"})[0], 200)
         self.assertEqual(self.request("/api/nothing", {})[0], 404)
 

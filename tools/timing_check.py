@@ -15,6 +15,7 @@ import time
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from app.board import Board, find_port
+from app import patches
 from app.songs import Library, Sequencer
 
 MUSIC_BOARD = os.path.join(os.path.dirname(os.path.dirname(
@@ -48,6 +49,7 @@ def main():
     ap.add_argument("songs", nargs="*", default=["tetris_full"])
     ap.add_argument("--load", action="store_true")
     ap.add_argument("--port")
+    ap.add_argument("--preset", default="Square", help="sound to play with")
     args = ap.parse_args()
 
     library = Library(MUSIC_BOARD)
@@ -63,6 +65,11 @@ def main():
         threading.Thread(target=busy, daemon=True).start()
     try:
         buzzers = board.start(library.default_pins())
+        patch = patches.preset(args.preset)
+        if patch is None:
+            sys.exit("No preset called " + args.preset)
+        board.send([patches.sound_line(patch)])
+        print("Sound:", args.preset, patches.sound_line(patch))
         for name in args.songs:
             song = library.get(name)
             if song is None or song.error:
@@ -106,6 +113,7 @@ def main():
                       "" if count == len(sent) else "  [board saw {} of {}]".format(count, len(sent))))
     finally:
         stop.set()
+        board.send([patches.sound_line(patches.DEFAULT)])
         board.close()
 
 

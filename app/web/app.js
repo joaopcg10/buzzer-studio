@@ -13,6 +13,8 @@ let state = null;
 let songs = [];
 let draftPins = null;                       // pin list being edited, or null
 let toastTimer = 0;
+let patchInfo = null;                       // presets, modes and chords
+const touched = {};                         // slider key -> time last moved here
 
 // ---- talking to the app -------------------------------------------------
 
@@ -140,7 +142,7 @@ function render(s) {
   $("songs").hidden = !songsMode;
 
   // Free play
-  $("free-count").textContent = s.board.buzzers;
+  $("free-hint").textContent = s.free_hint;
   const held = new Set(s.held);
   for (const key of $("piano").children) key.classList.toggle("on", held.has(+key.dataset.note));
   $("held-names").textContent = s.held.length ? s.held.map(noteName).join("  ") : "—";
@@ -163,26 +165,28 @@ function render(s) {
   $("now-pos").textContent = clock(song.pos_ms);
   $("now-len").textContent = clock(song.length_ms);
 
-  // Buzzer tiles
-  const tiles = $("tiles");
-  if (tiles.children.length !== s.pins.length || pinsChanged) {
-    tiles.textContent = "";
-    for (const pin of s.pins) {
-      const tile = document.createElement("div");
-      tile.className = "tile";
-      tile.appendChild(document.createElement("b"));
-      const label = document.createElement("span");
-      label.textContent = "GPIO " + pin;
-      tile.appendChild(label);
-      tiles.appendChild(tile);
+  // Buzzer tiles: the note on each buzzer, in whichever view is showing
+  for (const tiles of [$("tiles"), $("free-tiles")]) {
+    if (tiles.children.length !== s.pins.length || pinsChanged) {
+      tiles.textContent = "";
+      for (const pin of s.pins) {
+        const tile = document.createElement("div");
+        tile.className = "tile";
+        tile.appendChild(document.createElement("b"));
+        const label = document.createElement("span");
+        label.textContent = "GPIO " + pin;
+        tile.appendChild(label);
+        tiles.appendChild(tile);
+      }
     }
+    s.voices.forEach((note, i) => {
+      const tile = tiles.children[i];
+      if (!tile) return;
+      tile.classList.toggle("on", note !== null);
+      tile.firstElementChild.textContent = note === null ? "·" : noteName(note);
+    });
   }
-  s.voices.forEach((note, i) => {
-    const tile = tiles.children[i];
-    if (!tile) return;
-    tile.classList.toggle("on", note !== null);
-    tile.firstElementChild.textContent = note === null ? "·" : noteName(note);
-  });
+  renderPatch(s.patch);
 
   // Song list highlights and enabled state
   for (const row of $("song-list").children) {
@@ -239,6 +243,114 @@ function renderSongs() {
     list.appendChild(empty);
   }
   if (state) render(state);
+}
+
+// ---- sound --------------------------------------------------------------
+
+const UNITS = {
+  width: (v) => v + " %", velocity: (v) => v + " %", attack_width: (v) => v + " %",
+  attack_ms: (v) => v ? v + " ms" : "off", lfo_depth: (v) => v ? "± " + v + " %" : "off",
+  lfo_rate: (v) => Number(v).toFixed(1) + " Hz", lfo_delay: (v) => v + " ms",
+  unison: (v) => v, detune: (v) => v + " ct",
+};
+const MODE_NAMES = { poly: "Poly", mono: "Mono", unison: "Unison", duo: "Duo", chord: "Chord" };
+
+async function loadPatches() {
+  try {
+    patchInfo = await (await fetch("/api/patches")).json();
+  } catch (e) { return; }
+  const presets = $("presets");
+  for (const p of patchInfo.presets) {
+    const b = document.createElement("button");
+    b.textContent = p.name;
+    b.onclick = () => post("/api/patch", { preset: p.name });
+    presets.appendChild(b);
+  }
+  const modes = $("modes");
+  for (const m of patchInfo.modes) {
+    const b = document.createElement("button");
+    b.textContent = MODE_NAMES[m] || m;
+    b.dataset.mode = m;
+    b.onclick = () => post("/api/patch", { values: { mode: m } });
+    modes.appendChild(b);
+  }
+  const chord = $("p-chord");
+  for (const c of patchInfo.chords) {
+    const o = document.createElement("option");
+    o.value = c;
+    o.textContent = c[0].toUpperCase() + c.slice(1);
+    chord.appendChild(o);
+  }
+  if (state) renderPatch(state.patch);
+}
+
+// Sliders send their value while they move, at most 20 times a second
+let pending = null, sending = false;
+async function sendPatch() {
+  if (sending || !pending) return;
+  sending = true;
+  const values = pending;
+  pending = null;
+  await post("/api/patch", { values });
+  setTimeout(() => { sending = false; sendPatch(); }, 50);
+}
+for (const input of document.querySelectorAll(".slider input[type=range]")) {
+  input.oninput = () => {
+    const key = input.dataset.key;
+    touched[key] = Date.now();
+    input.nextElementSibling.textContent = UNITS[key](input.value);
+    pending = Object.assign(pending || {}, { [key]: Number(input.value) });
+    if (state) drawWave(Object.assign({}, state.patch, pending));
+    sendPatch();
+  };
+}
+$("p-chord").onchange = (e) => post("/api/patch", { values: { chord: e.target.value } });
+$("p-legato").onchange = (e) => post("/api/patch", { values: { legato: e.target.checked } });
+
+function drawWave(p) {
+  // Three periods of the pulse at its resting width, with the range the
+  // LFO sweeps shown as a fainter second edge
+  const W = 240, H = 56, top = 12, bottom = 44, period = W / 3;
+  const edge = (width) => {
+    let d = "";
+    for (let k = 0; k < 3; k++) {
+      const x = k * period, on = period * width / 100;
+      d += "M" + x + " " + bottom + "V" + top + "H" + (x + on) + "V" + bottom + "H" + (x + period);
+    }
+    return d;
+  };
+  let d = edge(p.width);
+  if (p.lfo_depth) {
+    const low = Math.max(p.width - p.lfo_depth, 0.5);
+    for (let k = 0; k < 3; k++) d += "M" + (k * period + period * low / 100) + " " + (top + 6) + "V" + bottom;
+  }
+  $("wave-path").setAttribute("d", d);
+}
+
+function renderPatch(p) {
+  if (!p) return;
+  $("patch-name").textContent = p.name;
+  for (const b of $("presets").children) b.setAttribute("aria-pressed", String(b.textContent === p.name));
+  for (const b of $("modes").children) b.setAttribute("aria-pressed", String(b.dataset.mode === p.mode));
+  for (const input of document.querySelectorAll(".slider input[type=range]")) {
+    const key = input.dataset.key;
+    // Leave a slider alone while it is being moved here
+    if (Date.now() - (touched[key] || 0) < 600) continue;
+    input.value = p[key];
+    input.nextElementSibling.textContent = UNITS[key](p[key]);
+  }
+  $("p-attack_width").closest(".slider").classList.toggle("off", !p.attack_ms);
+  $("p-lfo_rate").closest(".slider").classList.toggle("off", !p.lfo_depth);
+  $("p-lfo_delay").closest(".slider").classList.toggle("off", !p.lfo_depth);
+  $("row-unison").hidden = p.mode !== "unison";
+  $("row-detune").hidden = !(p.mode === "unison" || p.mode === "duo");
+  $("row-chord").hidden = p.mode !== "chord";
+  $("row-legato").hidden = !(p.mode === "mono" || p.mode === "unison");
+  $("p-unison").max = state ? Math.max(2, state.pins.length) : 8;
+  if (document.activeElement !== $("p-chord")) $("p-chord").value = p.chord;
+  $("p-legato").checked = p.legato;
+  $("mode-hint").textContent = state ? state.free_hint : "";
+  if (!pending) drawWave(p);
 }
 
 // ---- settings -----------------------------------------------------------
@@ -353,5 +465,6 @@ $("quit").onclick = async () => {
 };
 
 buildPiano();
+loadPatches();
 listen();
 loadSongs();

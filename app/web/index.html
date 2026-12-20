@@ -32,7 +32,7 @@
     <div class="panel">
       <div class="panel-head">
         <h2>Play the keyboard</h2>
-        <p id="free-hint">Up to <b id="free-count">6</b> notes at once. A further note replaces the one held longest.</p>
+        <p id="free-hint"></p>
       </div>
       <div class="piano-wrap"><div class="piano" id="piano" aria-hidden="true"></div></div>
       <div class="readouts">
@@ -49,6 +49,7 @@
           <div class="value"><i class="led" id="pedal-led"></i></div>
         </div>
       </div>
+      <div class="tiles free-tiles" id="free-tiles"></div>
     </div>
   </section>
 
@@ -75,6 +76,41 @@
       </div>
       <div class="notice" id="songs-error" hidden></div>
       <ul class="song-list" id="song-list"></ul>
+    </div>
+  </section>
+  <section class="panel sound" id="sound">
+    <div class="panel-head row">
+      <div>
+        <h2>Sound <span class="patch-name" id="patch-name"></span></h2>
+        <p>The pulse settings shape every note, in songs too. Voice modes apply to Free play.</p>
+      </div>
+      <svg class="wave" id="wave" viewBox="0 0 240 56" preserveAspectRatio="none" aria-hidden="true"><path id="wave-path"/></svg>
+    </div>
+    <div class="chips" id="presets" role="group" aria-label="Presets"></div>
+    <div class="sound-grid">
+      <div class="group">
+        <h3>Pulse</h3>
+        <div class="slider"><label for="p-width">Width</label><input id="p-width" type="range" data-key="width" min="1" max="50" step="1"><output></output></div>
+        <div class="slider"><label for="p-velocity" title="How much a soft key press narrows the pulse">Touch</label><input id="p-velocity" type="range" data-key="velocity" min="0" max="100" step="5"><output></output></div>
+        <h3>Attack</h3>
+        <div class="slider"><label for="p-attack_width">Start width</label><input id="p-attack_width" type="range" data-key="attack_width" min="1" max="50" step="1"><output></output></div>
+        <div class="slider"><label for="p-attack_ms">Time</label><input id="p-attack_ms" type="range" data-key="attack_ms" min="0" max="1500" step="10"><output></output></div>
+      </div>
+      <div class="group">
+        <h3>Width LFO</h3>
+        <div class="slider"><label for="p-lfo_depth">Depth</label><input id="p-lfo_depth" type="range" data-key="lfo_depth" min="0" max="25" step="1"><output></output></div>
+        <div class="slider"><label for="p-lfo_rate">Rate</label><input id="p-lfo_rate" type="range" data-key="lfo_rate" min="0.1" max="20" step="0.1"><output></output></div>
+        <div class="slider"><label for="p-lfo_delay">Delay</label><input id="p-lfo_delay" type="range" data-key="lfo_delay" min="0" max="2000" step="50"><output></output></div>
+      </div>
+      <div class="group">
+        <h3>Voices</h3>
+        <div class="seg" id="modes" role="group" aria-label="Voice mode"></div>
+        <p class="help" id="mode-hint"></p>
+        <div class="slider" id="row-unison"><label for="p-unison">Buzzers</label><input id="p-unison" type="range" data-key="unison" min="2" max="8" step="1"><output></output></div>
+        <div class="slider" id="row-detune"><label for="p-detune">Detune</label><input id="p-detune" type="range" data-key="detune" min="0" max="50" step="1"><output></output></div>
+        <div class="slider" id="row-chord"><label for="p-chord">Chord</label><select id="p-chord"></select></div>
+        <label class="check" id="row-legato"><input id="p-legato" type="checkbox"> Legato: overlapping keys do not restart the note</label>
+      </div>
     </div>
   </section>
 </main>

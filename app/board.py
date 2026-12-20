@@ -8,7 +8,7 @@ import time
 import serial
 from serial.tools import list_ports
 
-REQUIRED_VERSION = 2
+REQUIRED_VERSION = 3
 CP210X = (0x10C4, 0xEA60)      # USB id of the board's serial chip
 
 
@@ -158,7 +158,7 @@ class Board:
             now = time.perf_counter()
         cost = 0.0
         for line in lines:
-            cost += self._COST_ALL_VOICES if line[0] in "BRDXK" else self._COST
+            cost += self._COST_ALL_VOICES if line[0] in "BRDXKW" else self._COST
         if cost > self._MAX_BACKLOG and len(lines) > 1:
             # Too much for one write: split it and pace the halves
             half = len(lines) // 2
@@ -206,6 +206,11 @@ class Board:
         line = self.wait_line("S ", timeout)
         notes, freqs = line[2:].split("/")
         return [int(x) for x in notes.split()], [int(x) for x in freqs.split()]
+
+    def widths(self, timeout=2.0):
+        """Pulse width of each voice now, in tenths of a percent"""
+        self.send(["Y"])
+        return [int(x) for x in self.wait_line("Y ", timeout)[2:].split()]
 
     def pins(self, timeout=2.0):
         self.send(["I"])

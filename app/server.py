@@ -9,6 +9,7 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+from . import patches
 from .engine import EngineError
 
 WEB = os.path.join(os.path.dirname(os.path.abspath(__file__)), "web")
@@ -81,6 +82,9 @@ class Handler(BaseHTTPRequestHandler):
             engine = self.server.engine
             songs = [s.info(len(engine.pins)) for s in engine.library.songs()]
             self._json(200, {"songs": songs, "error": engine.library.error})
+        elif path == "/api/patches":
+            self._json(200, {"presets": patches.PRESETS, "ranges": patches.RANGES,
+                             "modes": patches.MODES, "chords": list(patches.CHORDS)})
         elif path == "/events":
             self._stream()
         else:
@@ -138,6 +142,9 @@ class Handler(BaseHTTPRequestHandler):
             elif path == "/api/song":
                 result = engine.call("song", action=body.get("action"),
                                      name=str(body.get("name", "")))
+            elif path == "/api/patch":
+                result = engine.call("patch", preset=body.get("preset"),
+                                     values=body.get("values"))
             elif path == "/api/settings":
                 result = engine.call("pins", pins=body.get("pins"))
             elif path == "/api/test-pin":

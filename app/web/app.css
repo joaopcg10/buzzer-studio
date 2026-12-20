@@ -187,3 +187,33 @@ main { max-width: 1120px; margin: 0 auto; padding: 20px 24px 60px; }
   .song .meta { display: none; }
   .banner { margin: 12px 14px 0; }
 }
+
+/* ---- sound ---- */
+.sound { margin-top: 18px; }
+.patch-name { color: var(--accent); font-weight: 500; margin-left: 8px; font-size: 14px; }
+.wave { width: 240px; height: 56px; flex: none; background: var(--panel-2); border: 1px solid var(--line);
+        border-radius: 10px; stroke: var(--accent); stroke-width: 1.6; }
+.chips { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 18px; }
+.chips button { padding: 6px 14px; border-radius: 999px; background: var(--panel-2);
+                border: 1px solid var(--line); font-size: 13.5px; color: var(--muted); }
+.chips button:hover { color: var(--text); border-color: var(--idle); }
+.chips button[aria-pressed="true"] { background: var(--accent); border-color: var(--accent);
+                                     color: var(--accent-ink); font-weight: 600; }
+.sound-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; }
+.group { background: var(--panel-2); border: 1px solid var(--line); border-radius: 10px; padding: 4px 16px 14px; }
+.group h3 { margin: 14px 0 8px; }
+.slider { display: grid; grid-template-columns: 84px 1fr 62px; align-items: center; gap: 10px; min-height: 34px; }
+.slider label { font-size: 13.5px; color: var(--muted); }
+.slider output { font: 13px var(--mono); text-align: right; color: var(--text); }
+.slider.off label, .slider.off output { opacity: .45; }
+input[type="range"] { width: 100%; accent-color: var(--accent); height: 22px; margin: 0; }
+.slider select { grid-column: 2 / 4; background: var(--panel); color: var(--text); border: 1px solid var(--line);
+                 border-radius: 8px; padding: 6px 8px; font: inherit; }
+.seg { display: flex; background: var(--panel); border: 1px solid var(--line); border-radius: 9px; padding: 3px; gap: 2px; }
+.seg button { flex: 1; border: 0; background: none; padding: 6px 4px; border-radius: 6px; font-size: 13px; color: var(--muted); }
+.seg button[aria-pressed="true"] { background: var(--accent); color: var(--accent-ink); font-weight: 600; }
+.group .help { margin: 8px 0 6px; min-height: 38px; }
+.check { display: flex; align-items: center; gap: 8px; font-size: 13.5px; color: var(--muted); margin-top: 8px; }
+.check input { accent-color: var(--accent); width: 16px; height: 16px; }
+.free-tiles { margin-top: 14px; }
+@media (max-width: 900px) { .sound-grid { grid-template-columns: 1fr; } .wave { display: none; } }
